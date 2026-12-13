@@ -15,6 +15,16 @@ Format:
 
 ---
 
+## 2026-12-13 — `ctrl+o` saves watched ranges without closing the editor
+
+- Add `ctrl+o` in `WatchedEditScreen` to save ranges and refresh the underlying
+  `VodScreen` immediately while keeping the editor modal open (`ctrl+s` remains
+  save-and-close). Chose `ctrl+o` (like nano's Write Out) over `ctrl+shift+s`
+  because terminals without Kitty/CSI-u keyboard protocol send the same byte as
+  `ctrl+s`, which would close the editor unexpectedly.
+
+---
+
 ## 2026-09-13 — fit long emote names to the VOD pane
 
 - Truncate only the rendered emote label, with a cell-aware ellipsis, so one

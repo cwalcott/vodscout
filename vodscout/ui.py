@@ -27,6 +27,7 @@ import threading
 import time
 import webbrowser
 from collections import Counter
+from collections.abc import Callable
 from functools import partial
 
 from rich.cells import cell_len, set_cell_size
@@ -881,26 +882,34 @@ class VodScreen(Screen):
             self.app.config,
             [wt.WatchedRange(moment.start_seconds, moment.end_seconds, "moment")],
         )
+        self._refresh_watched_view()
+        start = an._format_timestamp(moment.start_seconds)
+        end = an._format_timestamp(moment.end_seconds)
+        self.notify(f"Marked {start}–{end} watched.")
+
+    def _refresh_watched_view(self) -> None:
+        """Reload watched coverage, header, and moments after ranges change."""
         self._recompute_coverage()
         self._refresh_header()
         self._load_moments()
         self._populate_moments()
-        start = an._format_timestamp(moment.start_seconds)
-        end = an._format_timestamp(moment.end_seconds)
-        self.notify(f"Marked {start}–{end} watched.")
 
     def action_edit(self) -> None:
         """Open the inline watched-range editor; refresh on save."""
 
         def after(saved: bool | None) -> None:
             if saved:
-                self._recompute_coverage()
-                self._refresh_header()
-                self._load_moments()
-                self._populate_moments()
+                self._refresh_watched_view()
                 self.notify("Watched ranges saved.")
 
-        self.app.push_screen(WatchedEditScreen(self.vod["id"], self.app.config), after)
+        self.app.push_screen(
+            WatchedEditScreen(
+                self.vod["id"],
+                self.app.config,
+                on_save=self._refresh_watched_view,
+            ),
+            after,
+        )
 
     def action_infer(self) -> None:
         """Re-infer watched ranges from the user's chat and merge them in."""
@@ -925,10 +934,7 @@ class VodScreen(Screen):
             )
             return
         actions.add_ranges(self.vod["id"], config, suggested)
-        self._recompute_coverage()
-        self._refresh_header()
-        self._load_moments()
-        self._populate_moments()
+        self._refresh_watched_view()
         self.notify(f"Inferred {len(suggested)} range(s) (merged).")
 
     def action_delete(self) -> None:
@@ -1218,12 +1224,19 @@ class WatchedEditScreen(ModalScreen[bool]):
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", priority=True),
         Binding("ctrl+s", "save", "Save", priority=True),
+        Binding("ctrl+o", "save_keep_open", "Save & stay", priority=True),
     ]
 
-    def __init__(self, vod_id: str, config: "cfg.Config") -> None:
+    def __init__(
+        self,
+        vod_id: str,
+        config: "cfg.Config",
+        on_save: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__()
         self.vod_id = vod_id
         self.config = config
+        self._on_save = on_save
 
     def compose(self) -> ComposeResult:
         ranges = wt.load(self.vod_id, self.config.chat_dir).ranges
@@ -1235,7 +1248,7 @@ class WatchedEditScreen(ModalScreen[bool]):
         with Vertical(id="editbox"):
             yield Static(
                 "Edit watched ranges — one per line · H:MM:SS-H:MM:SS\n"
-                "[dim]ctrl-s save · esc cancel[/dim]",
+                "[dim]ctrl-s save & close · ctrl-o save · esc cancel[/dim]",
                 id="edithint",
             )
             yield TextArea(initial, id="editarea")
@@ -1243,7 +1256,8 @@ class WatchedEditScreen(ModalScreen[bool]):
     def action_cancel(self) -> None:
         self.dismiss(False)
 
-    def action_save(self) -> None:
+    def _save_ranges(self) -> bool:
+        """Parse and persist the editor contents; return True on success."""
         text = self.query_one("#editarea", TextArea).text
         parsed: list[wt.WatchedRange] = []
         for line in (ln.strip() for ln in text.splitlines()):
@@ -1260,12 +1274,22 @@ class WatchedEditScreen(ModalScreen[bool]):
                 )
             except (ValueError, FileNotFoundError) as e:
                 self.notify(f"{line!r}: {e}", severity="error")
-                return
+                return False
         if parsed:
             wt.save(wt.WatchedRanges(parsed, ""), self.vod_id, self.config.chat_dir)
         else:
             wt.clear(self.vod_id, self.config.chat_dir)
-        self.dismiss(True)
+        return True
+
+    def action_save(self) -> None:
+        if self._save_ranges():
+            self.dismiss(True)
+
+    def action_save_keep_open(self) -> None:
+        if self._save_ranges():
+            if self._on_save is not None:
+                self._on_save()
+            self.notify("Watched ranges saved.")
 
 
 class VodscoutApp(App):
