@@ -1,4 +1,6 @@
+import concurrent.futures
 import json
+import time
 
 import pytest
 
@@ -284,6 +286,7 @@ def test_pagination_recovers_from_empty_pages_at_same_cursor(monkeypatch):
 
 @pytest.mark.parametrize("has_messages", [False, True])
 def test_explicit_terminal_empty_page_ends_pagination(monkeypatch, has_messages):
+    monkeypatch.setattr(fetcher, "_CHAT_REQUEST_INTERVAL", 0.0)
     pages = iter(
         ([_chat_page(10, {"hasNextPage": True})] if has_messages else [])
         + [_chat_page(page_info={"hasNextPage": False})]
@@ -292,3 +295,136 @@ def test_explicit_terminal_empty_page_ends_pagination(monkeypatch, has_messages)
     assert [m["time"] for m in fetcher._iter_messages(None, "123")] == (
         [10] if has_messages else []
     )
+
+
+def test_throttled_empty_page_mid_vod_retries_and_recovers(monkeypatch):
+    monkeypatch.setattr(fetcher, "_CHAT_REQUEST_INTERVAL", 0.0)
+    sleeps = []
+    monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
+    pages = iter(
+        [
+            _chat_page(10, {"hasNextPage": True, "hasPreviousPage": False}),
+            _chat_page(page_info={"hasNextPage": False, "hasPreviousPage": False}),
+            _chat_page(20, {"hasNextPage": False, "hasPreviousPage": True}),
+        ]
+    )
+    variables = []
+
+    def gql_post(session, payload):
+        variables.append(payload["variables"])
+        return next(pages)
+
+    monkeypatch.setattr(fetcher, "_gql_post", gql_post)
+    assert [m["time"] for m in fetcher._iter_messages(None, "123")] == [10, 20]
+    assert [v.get("cursor") for v in variables] == [None, "10", "10"]
+    assert sleeps == [2.5]
+
+
+def test_persistent_throttled_empty_pages_discard_partial_download(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(fetcher, "_CHAT_REQUEST_INTERVAL", 0.0)
+    monkeypatch.setattr(
+        fetcher, "_video_metadata", lambda _: {"owner": {"login": "shroud"}}
+    )
+    monkeypatch.setattr(fetcher.time, "sleep", lambda _: None)
+    throttled = _chat_page(page_info={"hasNextPage": False, "hasPreviousPage": False})
+    pages = iter([_chat_page(10, {"hasNextPage": True})] + [throttled] * 3)
+    monkeypatch.setattr(fetcher, "_gql_post", lambda *_: next(pages))
+
+    with pytest.raises(ValueError, match="Incomplete chat download.*Please retry"):
+        fetcher.fetch_by_url("123", Config(tmp_path), on_progress=lambda *_: None)
+
+    assert not (tmp_path / "shroud" / "123.txt").exists()
+    assert not (tmp_path / "shroud" / "123.tmp").exists()
+    assert not (tmp_path / "shroud" / "123.meta.json").exists()
+
+
+def test_first_page_empty_vod_with_has_previous_false_does_not_retry(monkeypatch):
+    monkeypatch.setattr(fetcher, "_CHAT_REQUEST_INTERVAL", 0.0)
+    sleeps = []
+    monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        fetcher,
+        "_gql_post",
+        lambda *_: _chat_page(
+            page_info={"hasNextPage": False, "hasPreviousPage": False}
+        ),
+    )
+    assert list(fetcher._iter_messages(None, "123")) == []
+    assert sleeps == []
+
+
+def test_concurrent_iter_messages_shares_request_pacing(monkeypatch):
+    monkeypatch.setattr(fetcher, "_CHAT_REQUEST_INTERVAL", 0.04)
+    monkeypatch.setattr(fetcher, "_last_chat_request", float("-inf"))
+
+    by_vod = {
+        "111": iter(
+            [
+                _chat_page(10, {"hasNextPage": True}),
+                _chat_page(20, {"hasNextPage": True}),
+                _chat_page(30, {"hasNextPage": False}),
+            ]
+        ),
+        "222": iter(
+            [
+                _chat_page(15, {"hasNextPage": True}),
+                _chat_page(25, {"hasNextPage": True}),
+                _chat_page(35, {"hasNextPage": False}),
+            ]
+        ),
+    }
+    timestamps = []
+
+    def gql_post(session, payload):
+        timestamps.append(time.monotonic())
+        return next(by_vod[payload["variables"]["videoID"]])
+
+    monkeypatch.setattr(fetcher, "_gql_post", gql_post)
+
+    def collect(vod_id):
+        return [m["time"] for m in fetcher._iter_messages(None, vod_id)]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(collect, "111")
+        f2 = pool.submit(collect, "222")
+        assert f1.result() == [10, 20, 30]
+        assert f2.result() == [15, 25, 35]
+
+    gaps = [b - a for a, b in zip(timestamps, timestamps[1:])]
+    assert len(gaps) == 5
+    assert all(gap >= 0.03 for gap in gaps)
+
+
+def test_cancel_aborts_during_throttle_backoff(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetcher, "_CHAT_REQUEST_INTERVAL", 0.0)
+    monkeypatch.setattr(
+        fetcher, "_video_metadata", lambda _: {"owner": {"login": "shroud"}}
+    )
+    monkeypatch.setattr(fetcher, "_third_party_emotes", lambda uid, sc=None: set())
+    pages = iter(
+        [
+            _chat_page(10, {"hasNextPage": True}),
+            _chat_page(page_info={"hasNextPage": False, "hasPreviousPage": False}),
+        ]
+    )
+    monkeypatch.setattr(fetcher, "_gql_post", lambda *_: next(pages))
+
+    calls = 0
+
+    def should_cancel():
+        nonlocal calls
+        calls += 1
+        return calls >= 4  # cancel partway through the 2.5s backoff
+
+    t0 = time.monotonic()
+    with pytest.raises(fetcher.DownloadCancelled):
+        fetcher.fetch_by_url(
+            "123",
+            Config(tmp_path),
+            on_progress=lambda *_: None,
+            should_cancel=should_cancel,
+        )
+    assert time.monotonic() - t0 < 1.0
+    assert not (tmp_path / "shroud" / "123.tmp").exists()

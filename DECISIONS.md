@@ -15,6 +15,23 @@ Format:
 
 ---
 
+## 2026-12-13 — pace concurrent chat fetches and reject throttled empty pages
+
+- **Bug:** Downloading 2+ VOD chats concurrently tripped Twitch GQL's burst
+  rate limit (~100 requests in ~7.5s), causing Twitch to return HTTP 200 with
+  `edges: []`, `hasNextPage: false`, and `hasPreviousPage: false`. `fetcher`
+  trusted `hasNextPage is False` as a normal end of VOD, saving truncated chat
+  logs as complete.
+- **Fix:** Pace `VideoCommentsByOffsetOrCursor` requests across threads
+  (`_CHAT_REQUEST_INTERVAL = 0.16s`, ~6.25 req/s shared budget) so concurrent
+  TUI downloads stay below the throttle threshold without blocking UI progress.
+  Additionally, an empty page mid-VOD (`cursor is not None`) with
+  `hasPreviousPage is False` is treated as a suspected throttle rather than
+  end-of-VOD and retried with cancel-aware backoff (`2.5s`, `5.0s`, failing on
+  the 3rd empty page instead of committing partial logs).
+
+---
+
 ## 2026-12-13 — `ctrl+o` saves watched ranges without closing the editor
 
 - Add `ctrl+o` in `WatchedEditScreen` to save ranges and refresh the underlying

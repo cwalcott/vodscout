@@ -1,7 +1,9 @@
 import contextlib
+import contextvars
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +21,17 @@ _CHAT_HASH = "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a"
 # Streamer-name VOD discovery — same public GQL endpoint used for chat,
 # no Twitch API credentials required.
 _VOD_LIST_LIMIT = 10  # recent archives to list per streamer
+
+# Twitch GQL throttles VideoCommentsByOffsetOrCursor once the request rate
+# crosses ~10 req/s (~100 requests in a short burst), returning HTTP 200 with
+# empty edges and both hasNextPage/hasPreviousPage false. Pace chat requests
+# across threads so concurrent downloads share the budget instead of colliding.
+_CHAT_REQUEST_INTERVAL = 0.16
+_CHAT_RATE_LOCK = threading.Lock()
+_last_chat_request = float("-inf")
+_cancel_check: contextvars.ContextVar["Callable[[], bool] | None"] = (
+    contextvars.ContextVar("_cancel_check", default=None)
+)
 
 # Third-party emote providers. BTTV/FFZ/7TV emotes aren't in Twitch's emote
 # system, so GQL delivers them as plain text — we recognize them by name
@@ -114,6 +127,34 @@ def _check_cancel(should_cancel: "Callable[[], bool] | None") -> None:
         raise DownloadCancelled
 
 
+def _sleep_cancelable(
+    seconds: float, should_cancel: "Callable[[], bool] | None"
+) -> None:
+    """Sleep up to `seconds`, polling `should_cancel` in short slices."""
+    if should_cancel is None or seconds <= 0:
+        if seconds > 0:
+            time.sleep(seconds)
+        return
+    remaining = seconds
+    while remaining > 0:
+        _check_cancel(should_cancel)
+        step = min(remaining, 0.1)
+        time.sleep(step)
+        remaining -= step
+    _check_cancel(should_cancel)
+
+
+def _wait_chat_slot(should_cancel: "Callable[[], bool] | None" = None) -> None:
+    """Pace GQL chat pagination across threads to avoid Twitch rate limits."""
+    global _last_chat_request
+    with _CHAT_RATE_LOCK:
+        _check_cancel(should_cancel)
+        remaining = _CHAT_REQUEST_INTERVAL - (time.monotonic() - _last_chat_request)
+        if remaining > 0:
+            _sleep_cancelable(remaining, should_cancel)
+        _last_chat_request = time.monotonic()
+
+
 def _third_party_emotes(
     user_id: str, should_cancel: "Callable[[], bool] | None" = None
 ) -> set[str]:
@@ -165,16 +206,26 @@ def _iter_messages(
 ):
     """Yield msg dicts for every chat message in the VOD."""
     third_party = third_party or set()
+    should_cancel = _cancel_check.get()
     cursor: str | None = None
     null_streak = 0
 
     while True:
+        _wait_chat_slot(should_cancel)
         data = _gql_post(session, _chat_payload(vod_id, cursor=cursor))
         comments = data["video"]["comments"]
         edges = comments.get("edges") or []
+        page_info = comments.get("pageInfo") or {}
 
         if not edges:
-            if comments.get("pageInfo", {}).get("hasNextPage") is False:
+            # Twitch's rate-limit response returns empty edges with both
+            # hasNextPage and hasPreviousPage set to false. Once pagination has
+            # moved past the first page (cursor is set), hasPreviousPage=False
+            # is bogus — retry with backoff instead of saving partial chat.
+            suspected_throttle = (
+                cursor is not None and page_info.get("hasPreviousPage") is False
+            )
+            if page_info.get("hasNextPage") is False and not suspected_throttle:
                 break  # An explicitly terminal empty page is a normal end.
             null_streak += 1
             if null_streak >= 3:
@@ -182,7 +233,7 @@ def _iter_messages(
                     f"Incomplete chat download for VOD {vod_id!r}: Twitch returned "
                     "three empty pages without confirming the end. Please retry."
                 )
-            time.sleep(0.5 * null_streak)
+            _sleep_cancelable(2.5 * null_streak, should_cancel)
             continue
 
         null_streak = 0
@@ -209,7 +260,7 @@ def _iter_messages(
                 msg["emotes"] = emotes
             yield msg
 
-        if not comments.get("pageInfo", {}).get("hasNextPage"):
+        if not page_info.get("hasNextPage"):
             break
         cursor = edges[-1]["cursor"]
 
@@ -253,13 +304,17 @@ def _stream_chat(
         session.headers["Client-ID"] = _CHAT_CLIENT_ID
         f = stack.enter_context(tmp_path.open("w"))
         count = 0
-        for msg in _iter_messages(session, vod_id, third_party):
-            _check_cancel(
-                should_cancel
-            )  # checked each page; aborts before the next fetch
-            f.write(json.dumps(msg, ensure_ascii=False) + "\n")
-            count += 1
-            report(msg["time"])
+        token = _cancel_check.set(should_cancel)
+        try:
+            for msg in _iter_messages(session, vod_id, third_party):
+                _check_cancel(
+                    should_cancel
+                )  # checked each page; aborts before the next fetch
+                f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                count += 1
+                report(msg["time"])
+        finally:
+            _cancel_check.reset(token)
     return count
 
 
